@@ -1917,7 +1917,7 @@ public abstract class AbstractContactAggregator {
         updateLookupKeyForContact(db, contactId);
     }
 
-    private void updateLookupKeyForContact(SQLiteDatabase db, long contactId) {
+    public final void updateLookupKeyForContact(SQLiteDatabase db, long contactId) {
         String lookupKey = computeLookupKeyForContact(db, contactId);
 
         if (lookupKey == null) {

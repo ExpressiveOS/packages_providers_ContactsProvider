@@ -74,7 +74,7 @@ public class ContactLookupKey {
         }
 
         lookupKey.append(getAccountHashCode(accountTypeWithDataSet, accountName));
-        if (sourceId == null) {
+        if (sourceId == null || sourceId.isEmpty()) {
             lookupKey.append('r').append(rawContactId).append('-').append(
                     NameNormalizer.normalize(displayName));
         } else {
