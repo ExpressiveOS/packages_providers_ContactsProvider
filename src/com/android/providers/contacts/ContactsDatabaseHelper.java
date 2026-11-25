@@ -370,6 +370,7 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
         String LOCALE = "locale";
         String DATABASE_TIME_CREATED = "database_time_created";
         String KNOWN_DIRECTORY_PACKAGES = "knownDirectoryPackages";
+        String EMPTY_SOURCE_ID_CLEANED = "empty_source_id_cleaned";
     }
 
     public interface Clauses {

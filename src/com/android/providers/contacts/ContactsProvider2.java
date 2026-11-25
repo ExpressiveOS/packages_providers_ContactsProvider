@@ -203,6 +203,7 @@ import com.android.providers.contacts.util.ContactsPermissions;
 import com.android.providers.contacts.util.DbQueryUtils;
 import com.android.providers.contacts.util.LogFields;
 import com.android.providers.contacts.util.LogUtils;
+import com.android.providers.contacts.util.PropertyUtils;
 import com.android.providers.contacts.util.NeededForTesting;
 import com.android.providers.contacts.util.PccAwareUidComparator;
 import com.android.providers.contacts.util.PccUtils;
@@ -290,6 +291,9 @@ public class ContactsProvider2 extends AbstractContactsProvider
     protected static final int BACKGROUND_TASK_MIGRATE_PHONE_ACCOUNT_HANDLES = 14;
 
     private static final int BACKGROUND_TASK_REFRESH_ACCOUNT_ATTRIBUTES = 15;
+
+    @VisibleForTesting
+    protected static final int BACKGROUND_TASK_CLEANUP_EMPTY_SOURCE_IDS = 16;
 
     protected static final int STATUS_NORMAL = 0;
     protected static final int STATUS_UPGRADING = 1;
@@ -1782,6 +1786,7 @@ public class ContactsProvider2 extends AbstractContactsProvider
         scheduleBackgroundTask(BACKGROUND_TASK_MIGRATE_PHONE_ACCOUNT_HANDLES);
         scheduleBackgroundTask(BACKGROUND_TASK_UPDATE_LOCALE);
         scheduleBackgroundTask(BACKGROUND_TASK_UPGRADE_AGGREGATION_ALGORITHM);
+        scheduleBackgroundTask(BACKGROUND_TASK_CLEANUP_EMPTY_SOURCE_IDS);
         scheduleBackgroundTask(BACKGROUND_TASK_UPDATE_SEARCH_INDEX);
         scheduleBackgroundTask(BACKGROUND_TASK_UPDATE_PROVIDER_STATUS);
         scheduleBackgroundTask(BACKGROUND_TASK_OPEN_WRITE_ACCESS);
@@ -2047,6 +2052,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
                         AccountManager.get(getContext()).getAccounts());
                 break;
             }
+
+            case BACKGROUND_TASK_CLEANUP_EMPTY_SOURCE_IDS: {
+                cleanupEmptySourceIdsInBackground();
+                break;
+            }
         }
     }
 
@@ -2297,6 +2307,52 @@ public class ContactsProvider2 extends AbstractContactsProvider
               .setResultCount(danglingContactsCount);
       LogUtils.log(logBuilder.build());
       Log.v(TAG, danglingContactsCount + " Dangling Contacts have been cleaned up.");
+    }
+
+    @VisibleForTesting
+    protected void cleanupEmptySourceIdsInBackground() {
+        switchToContactMode();
+        if ("1".equals(mContactsHelper.getProperty(DbProperties.EMPTY_SOURCE_ID_CLEANED, "0"))) {
+            return;
+        }
+        final SQLiteDatabase db = mContactsHelper.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            final ArrayList<Long> affectedContactIds = new ArrayList<>();
+            try (Cursor c = db.query(
+                    true /* distinct */,
+                    Tables.RAW_CONTACTS,
+                    new String[] { RawContacts.CONTACT_ID },
+                    RawContacts.SOURCE_ID + "='' AND " + RawContacts.CONTACT_ID + " NOT NULL",
+                    null, null, null, null, null)) {
+                while (c.moveToNext()) {
+                    affectedContactIds.add(c.getLong(0));
+                }
+            }
+
+            final ContentValues nullSourceId = new ContentValues(1);
+            nullSourceId.putNull(RawContacts.SOURCE_ID);
+            final int updatedRows = db.update(
+                    Tables.RAW_CONTACTS,
+                    nullSourceId,
+                    RawContacts.SOURCE_ID + "=''",
+                    null);
+
+            for (long contactId : affectedContactIds) {
+                mContactAggregator.updateLookupKeyForContact(db, contactId);
+            }
+
+            PropertyUtils.setProperty(db, DbProperties.EMPTY_SOURCE_ID_CLEANED, "1");
+            db.setTransactionSuccessful();
+
+            if (updatedRows > 0) {
+                invalidateFastScrollingIndexCache();
+                Log.i(TAG, "Normalized " + updatedRows + " empty sourceid raw_contacts and "
+                        + "rebuilt lookup keys for " + affectedContactIds.size() + " contacts.");
+            }
+        } finally {
+            db.endTransaction();
+        }
     }
 
     @Override
@@ -3628,6 +3684,10 @@ public class ContactsProvider2 extends AbstractContactsProvider
         // Create a shallow copy and initialize the contact ID to null.
         final ContentValues values = new ContentValues(inputValues);
         values.putNull(RawContacts.CONTACT_ID);
+        if (values.containsKey(RawContacts.SOURCE_ID)
+                && TextUtils.isEmpty(values.getAsString(RawContacts.SOURCE_ID))) {
+            values.putNull(RawContacts.SOURCE_ID);
+        }
 
         // Populate the relevant values before inserting the new entry into the database.
         final long accountId = replaceAccountInfoByAccountId(uri, values,
@@ -4882,7 +4942,23 @@ public class ContactsProvider2 extends AbstractContactsProvider
                             mDbHelper.get().exceptionMessage("Missing a lookup key", uri));
                 }
                 final String lookupKey = pathSegments.get(2);
-                final long contactId = lookupContactIdByLookupKey(db, lookupKey);
+                long contactId = -1;
+                if (segmentCount == 4) {
+                    final long uriContactId = ContentUris.parseId(uri);
+                    if (DatabaseUtils.longForQuery(db,
+                            "SELECT COUNT(*) FROM " + Tables.CONTACTS
+                                    + " WHERE " + Contacts._ID + "=? AND "
+                                    + Contacts.LOOKUP_KEY + "=?",
+                            new String[] {
+                                    String.valueOf(uriContactId),
+                                    Uri.encode(lookupKey)
+                            }) > 0) {
+                        contactId = uriContactId;
+                    }
+                }
+                if (contactId == -1) {
+                    contactId = lookupContactIdByLookupKey(db, lookupKey);
+                }
                 count = updateContactOptions(db, contactId, values, callerIsSyncAdapter);
                 break;
             }
@@ -5373,6 +5449,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
         mSelectionArgs1[0] = Long.toString(rawContactId);
 
         values = fixUpUsageColumnsForEdit(values);
+        if (values.containsKey(RawContacts.SOURCE_ID)
+                && values.get(RawContacts.SOURCE_ID) != null
+                && TextUtils.isEmpty(values.getAsString(RawContacts.SOURCE_ID))) {
+            values = new ContentValues(values);
+            values.putNull(RawContacts.SOURCE_ID);
+        }
 
         if (values.size() == 0) {
             return 0; // Nothing to update; bail out.
@@ -8883,11 +8965,17 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
         StringBuilder sb = new StringBuilder();
         sb.append(RawContacts.SOURCE_ID + " IN (");
+        boolean hasSourceId = false;
         for (LookupKeySegment segment : segments) {
-            if (segment.lookupType == ContactLookupKey.LOOKUP_TYPE_SOURCE_ID) {
+            if (segment.lookupType == ContactLookupKey.LOOKUP_TYPE_SOURCE_ID
+                    && !TextUtils.isEmpty(segment.key)) {
                 DatabaseUtils.appendEscapedSQLString(sb, segment.key);
                 sb.append(",");
+                hasSourceId = true;
             }
+        }
+        if (!hasSourceId) {
+            return -1;
         }
         sb.setLength(sb.length() - 1);  // Last comma.
         sb.append(") AND " + RawContacts.CONTACT_ID + " NOT NULL");
